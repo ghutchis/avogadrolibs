@@ -1180,14 +1180,16 @@ bool CrystalTools::buildSupercell(Molecule& molecule, const Vector3& rangeMin,
 
           const Vector3 newPos = atoms.at(i) + displacement;
           Index existingIdx = MaxIndex;
-          // Coincident atoms with different disorder labels are different
-          // sites (substitutional disorder), so only merge matching labels.
+          // Coincident atoms of different elements or with different disorder
+          // labels are different sites (substitutional disorder), so only
+          // merge matching ones.
           const std::string assembly = source.disorderAssembly(i);
           const std::string group = source.disorderGroup(i);
           auto sameLabels = [&](Index idx) {
-            return !hasDisorder ||
-                   (molecule.disorderAssembly(idx) == assembly &&
-                    molecule.disorderGroup(idx) == group);
+            return molecule.atomicNumber(idx) == atomicNums[i] &&
+                   (!hasDisorder ||
+                    (molecule.disorderAssembly(idx) == assembly &&
+                     molecule.disorderGroup(idx) == group));
           };
           if (grid.find(newPos, existingIdx, sameLabels)) {
             copyMap[i] = existingIdx;

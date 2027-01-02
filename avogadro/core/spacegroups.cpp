@@ -1023,11 +1023,13 @@ void addImage(Molecule& mol, Index source, const Vector3& position)
   mol.copySiteProperties(newAtom.index(), mol, source);
 }
 
-// True if atom @p index carries the disorder labels of atom @p source. A
-// molecule without disorder labels matches everything, so coincident atoms
-// are merged as before.
-bool hasSameDisorder(const Molecule& mol, Index index, Index source)
+// True if atom @p index has the element and disorder labels of atom @p source,
+// so that the two are one site if they coincide. Different elements can share
+// a position without any labels (substitutional disorder).
+bool isSameKindOfSite(const Molecule& mol, Index index, Index source)
 {
+  if (mol.atomicNumber(index) != mol.atomicNumber(source))
+    return false;
   if (mol.disorderGroups().empty())
     return true;
   return mol.disorderAssembly(index) == mol.disorderAssembly(source) &&
@@ -1113,12 +1115,12 @@ void fillWithTransforms(
       if (wrapToCell)
         newCandidate = uc->wrapCartesian(newCandidate);
 
-      // If there is already any atom in this location within a
-      // certain tolerance, do not add the atom.
+      // If there is already an atom of the same kind in this location within
+      // a certain tolerance, do not add the atom.
       bool atomAlreadyPresent = false;
       for (Index k = 0; k < mol.atomCount(); k++) {
         Real distance = uc->distance(mol.atomPosition3d(k), newCandidate);
-        if (distance <= cartTol && hasSameDisorder(mol, k, i)) {
+        if (distance <= cartTol && isSameKindOfSite(mol, k, i)) {
           atomAlreadyPresent = true;
           break; // no need to keep looking
         }
@@ -1364,7 +1366,7 @@ void SpaceGroups::fillTranslationalCopies(Molecule& mol, double cartTol)
       for (Index k = 0; k < mol.atomCount(); k++) {
         Real distSq = (mol.atomPosition3d(k) - newCandidate).squaredNorm();
 
-        if (distSq <= cartTolSq && hasSameDisorder(mol, k, i)) {
+        if (distSq <= cartTolSq && isSameKindOfSite(mol, k, i)) {
           atomAlreadyPresent = true;
           break;
         }
