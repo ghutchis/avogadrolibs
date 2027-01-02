@@ -10,6 +10,7 @@ RPCError = load_connect_module().RPCError
 
 RESULT = {
     "atomCount": 16,
+    "packingMode": "atoms",
     "fellBackToAtoms": False,
     "filledFromSymmetry": True,
 }

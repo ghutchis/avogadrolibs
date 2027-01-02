@@ -170,6 +170,10 @@ SEEDS = {
         command("buildSupercell", options(rangeMin=lst(*[f64(-0.25)] * 3),
                                           rangeMax=lst(*[f64(1.25)] * 3))),
         UNDO_REDO]),
+    "crystal_supercell_auto": seed(2, [
+        command("buildSupercell", options(a=small(2),
+                                          packingMode=text("auto"))),
+        UNDO_REDO]),
     "crystal_no_cell": seed(0, [
         command("wrapUnitCell"), command("standardCrystalOrientation")]),
     "focus_selection": seed(0, [

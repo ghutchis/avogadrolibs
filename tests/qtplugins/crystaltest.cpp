@@ -370,6 +370,82 @@ TEST_F(CrystalCommandTest, buildSupercellRangeAndModes)
   }
 }
 
+// Each mode keeps different atoms of two molecules that cross the limit at
+// 0.95 of a: one has its centroid inside, and the other only an atom.
+TEST_F(CrystalCommandTest, buildSupercellModesAtBoundary)
+{
+  auto build = [this]() {
+    m_harness.buildEmpty();
+    auto* mol = m_harness.molecule();
+    mol->setUnitCell(new UnitCell(Vector3(10.0, 0.0, 0.0),
+                                  Vector3(0.0, 10.0, 0.0),
+                                  Vector3(0.0, 0.0, 10.0)));
+    mol->addAtom(6, Vector3(8.5, 2.0, 5.0));
+    mol->addAtom(8, Vector3(9.6, 2.0, 5.0));
+    mol->addBond(0, 1, 2);
+    mol->addAtom(6, Vector3(9.2, 7.0, 5.0));
+    mol->addAtom(8, Vector3(10.3, 7.0, 5.0));
+    mol->addBond(2, 3, 2);
+    mol->setHallNumber(1);
+  };
+  auto run = [this](const char* mode) {
+    return m_harness.run("buildSupercell", { { "rangeMin", triple(0.0) },
+                                             { "rangeMax", triple(0.95) },
+                                             { "packingMode", mode } });
+  };
+
+  struct Case
+  {
+    const char* mode;
+    const char* used;
+    std::vector<double> x;
+    Index bonds;
+  };
+  const std::vector<Case> cases = {
+    { "atoms", "atoms", { 0.3, 8.5, 9.2 }, 0 },
+    { "centroid", "centroid", { 8.5, 9.6 }, 1 },
+    { "anyAtom", "anyAtom", { -0.8, 0.3, 8.5, 9.2, 9.6, 10.3 }, 3 },
+    { "auto", "centroid", { 8.5, 9.6 }, 1 },
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.mode);
+    build();
+    const CommandOutcome out = run(c.mode);
+    ASSERT_EQ(out.status, CommandStatus::Finished) << describe(out);
+    EXPECT_EQ(out.result.value("packingMode").toString(), QString(c.used));
+    const auto* mol = m_harness.molecule();
+    std::vector<double> x;
+    for (Index i = 0; i < mol->atomCount(); ++i)
+      x.push_back(mol->atomPosition3d(i).x());
+    std::sort(x.begin(), x.end());
+    ASSERT_EQ(x.size(), c.x.size());
+    for (size_t i = 0; i < x.size(); ++i)
+      EXPECT_NEAR(x[i], c.x[i], 1e-6);
+    EXPECT_EQ(mol->bondCount(), c.bonds);
+  }
+
+  build();
+  const MoleculeSnapshot before = m_harness.snapshot();
+  const CommandOutcome out = run("allAtoms");
+  EXPECT_EQ(out.status, CommandStatus::Failed) << describe(out);
+  EXPECT_TRUE(out.message.contains("Nothing fits")) << describe(out);
+  EXPECT_EQ(m_harness.snapshot(), before);
+}
+
+// "auto" packs atoms if there are no molecules, here single argon atoms.
+TEST_F(CrystalCommandTest, buildSupercellAutoWithoutMolecules)
+{
+  auto* mol = m_harness.molecule();
+  mol->setUnitCell(new UnitCell(Vector3(8.0, 0.0, 0.0), Vector3(0.0, 8.0, 0.0),
+                                Vector3(0.0, 0.0, 8.0)));
+  mol->addAtom(18, Vector3(1.0, 1.0, 1.0));
+  const CommandOutcome out =
+    m_harness.run("buildSupercell", { { "a", 2 }, { "packingMode", "auto" } });
+  ASSERT_EQ(out.status, CommandStatus::Finished) << describe(out);
+  EXPECT_EQ(out.result.value("packingMode").toString(), "atoms");
+  EXPECT_EQ(mol->atomCount(), 2u);
+}
+
 TEST_F(CrystalCommandTest, buildSupercellWithoutSpaceGroup)
 {
   buildAsymmetricUnit(*m_harness.molecule());

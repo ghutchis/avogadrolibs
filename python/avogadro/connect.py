@@ -429,7 +429,9 @@ class connect:
         :param range_max: Upper fractional limit along a, b and c.
         :param packing_mode: What has to be inside the range: "atoms" (the
             default), or whole molecules by "centroid", "anyAtom" or
-            "allAtoms".
+            "allAtoms". "auto" uses "centroid" if the crystal is made of
+            separate molecules, and "atoms" otherwise or if the cell has
+            more than 2000 atoms.
         :param fill_from_symmetry: Fill the cell from its space group first.
             If not given, this is done when possible.
         :param periodic_bonds: Bond copies across cell boundaries when
@@ -437,7 +439,7 @@ class connect:
         :param wait: If True (the default), return the command's data.
         :param timeout: Seconds to allow the command, when wait is True.
         :returns: With wait=True, a dict with ``atomCount``,
-            ``fellBackToAtoms``, ``filledFromSymmetry`` and, if the cell
+            ``packingMode`` (the one used), ``fellBackToAtoms``, ``filledFromSymmetry`` and, if the cell
             could not be filled, ``warning``; with wait=False, the raw
             response.
         :raises RPCError: with code -2 if there is no unit cell, the range is

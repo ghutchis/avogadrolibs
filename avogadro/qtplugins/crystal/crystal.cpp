@@ -228,8 +228,10 @@ void Crystal::registerCrystalCommands()
     "rangeMax", tr("Upper fractional limit along a, b and c.")));
   supercell.arguments.push_back(
     CommandArgumentSpec::enumeration(
-      "packingMode", tr("What has to be inside the range."),
-      { "atoms", "centroid", "anyAtom", "allAtoms" })
+      "packingMode",
+      tr("What has to be inside the range. Use auto for centroid if the "
+         "crystal is made of separate molecules, and atoms otherwise."),
+      { "atoms", "centroid", "anyAtom", "allAtoms", "auto" })
       .withDefault(QStringLiteral("atoms")));
   supercell.arguments.push_back(CommandArgumentSpec::boolean(
     "fillFromSymmetry",
@@ -283,7 +285,7 @@ void Crystal::buildSupercellCommand(const QtGui::CommandArguments& args)
     }
   }
 
-  const QString packing = args.string("packingMode");
+  QString packing = args.string("packingMode");
   auto mode = CrystalTools::PackingMode::Atoms;
   if (packing == "centroid")
     mode = CrystalTools::PackingMode::MoleculesCentroid;
@@ -305,6 +307,12 @@ void Crystal::buildSupercellCommand(const QtGui::CommandArguments& args)
         : tr("The cell cannot be filled: the space group is not known."));
     return;
   }
+  if (packing == "auto") {
+    mode = CrystalTools::suggestedPackingMode(*m_molecule, wantsFill);
+    packing = mode == CrystalTools::PackingMode::MoleculesCentroid ? "centroid"
+                                                                   : "atoms";
+  }
+
   CrystalTools::Options options = CrystalTools::None;
   if (args.boolean("periodicBonds"))
     options |= CrystalTools::PerceivePeriodicBonds;
@@ -328,6 +336,7 @@ void Crystal::buildSupercellCommand(const QtGui::CommandArguments& args)
 
   QVariantMap result;
   result.insert("atomCount", static_cast<qulonglong>(m_molecule->atomCount()));
+  result.insert("packingMode", packing);
   result.insert("fellBackToAtoms", packed.hadPeriodicComponent);
   result.insert("filledFromSymmetry", packed.filled);
   if (!explicitFill && !problem.isEmpty())
