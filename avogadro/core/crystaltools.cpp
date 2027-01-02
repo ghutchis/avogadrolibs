@@ -1294,6 +1294,13 @@ bool hasPackablePositions(const Molecule& molecule)
   if (!cell || !cell->cellMatrix().allFinite() ||
       !UnitCell::isRegular(cell->cellMatrix()))
     return false;
+  // The rows are the inverse spacings of the lattice planes. In a cell thinner
+  // than twice the tolerance, rounding does not find the nearest copy of a
+  // site.
+  if (!(cell->fractionalMatrix().rowwise().norm().maxCoeff() * 2.0 *
+          siteTolerance <
+        1.0))
+    return false;
   const Array<Vector3>& positions = molecule.atomPositions3d();
   if (positions.size() != molecule.atomCount())
     return false;
@@ -1423,12 +1430,20 @@ std::vector<Vector3> fractionalPositions(const Molecule& molecule)
   return frac;
 }
 
+// Which bonds to perceive, besides those the molecule has.
+enum class Perception
+{
+  None,
+  AcrossFaces, // as buildSupercell() does with PerceivePeriodicBonds
+  All
+};
+
 // The bonds between the sites of @a molecule, each one once: its own, then
 // those perceived between the sites.
 std::vector<SiteBond> findSiteBonds(const Molecule& molecule,
                                     const std::vector<Vector3>& frac,
                                     const std::vector<Index>& site,
-                                    double tolerance)
+                                    double tolerance, Perception perception)
 {
   const Index numAtoms = molecule.atomCount();
   const UnitCell& cell = *molecule.unitCell();
@@ -1472,6 +1487,9 @@ std::vector<SiteBond> findSiteBonds(const Molecule& molecule,
     addSiteBond(site[u], site[v], offset + wrap(v) - wrap(u), orders[b]);
   }
 
+  if (perception == Perception::None)
+    return bonds;
+
   // Perceive bonds between the sites alone. Among all the copies that a packing
   // view holds, the number of bonded pairs would grow as its square.
   Molecule unbonded;
@@ -1483,8 +1501,8 @@ std::vector<SiteBond> findSiteBonds(const Molecule& molecule,
     appendSite(unbonded, molecule, i, molecule.atomPositions3d()[i]);
     source.push_back(i);
   }
-  for (const auto& bond :
-       CrystalTools::perceivePeriodicBonds(unbonded, tolerance, true)) {
+  for (const auto& bond : CrystalTools::perceivePeriodicBonds(
+         unbonded, tolerance, perception == Perception::All)) {
     addSiteBond(source[bond.atom1], source[bond.atom2], bond.offset,
                 bond.order);
   }
@@ -1497,6 +1515,7 @@ std::vector<SiteBond> findSiteBonds(const Molecule& molecule,
 Array<CrystalTools::PeriodicComponent> findComponents(const Molecule& molecule,
                                                       double tolerance,
                                                       std::vector<Index>& site,
+                                                      Perception perception,
                                                       bool atomByAtom = false)
 {
   Array<CrystalTools::PeriodicComponent> components;
@@ -1506,7 +1525,7 @@ Array<CrystalTools::PeriodicComponent> findComponents(const Molecule& molecule,
   site = findSites(molecule, frac);
 
   const std::vector<SiteBond> bonds =
-    findSiteBonds(molecule, frac, site, tolerance);
+    findSiteBonds(molecule, frac, site, tolerance, perception);
   std::vector<std::vector<std::pair<Index, Vector3i>>> neighbors(numAtoms);
   for (const SiteBond& bond : bonds) {
     neighbors[bond.atom1].emplace_back(bond.atom2, bond.offset);
@@ -1957,7 +1976,8 @@ Index operationCount(const Molecule& molecule)
 {
   if (molecule.hallNumber() != 0)
     return SpaceGroups::transformsCount(molecule.hallNumber());
-  return SpaceGroups::storedOperations(molecule).size();
+  // The atom itself is kept even if a file leaves out the identity.
+  return SpaceGroups::storedOperations(molecule).size() + 1;
 }
 
 // Bond every atom from @a first on to the atoms within bonding distance of it.
@@ -2159,7 +2179,7 @@ Array<CrystalTools::PeriodicComponent> CrystalTools::periodicComponents(
   if (!std::isfinite(tolerance) || !hasPackablePositions(molecule))
     return Array<PeriodicComponent>();
   std::vector<Index> site;
-  return findComponents(molecule, tolerance, site);
+  return findComponents(molecule, tolerance, site, Perception::All);
 }
 
 CrystalTools::PackingResult CrystalTools::packCrystal(Molecule& molecule,
@@ -2193,10 +2213,15 @@ CrystalTools::PackingResult CrystalTools::packCrystal(Molecule& molecule,
                      integerLimits ? &cells : nullptr, opts);
   }
 
+  // Atoms mode bonds what buildSupercell() would, and no more.
   const bool atomByAtom = mode == PackingMode::Atoms;
+  const bool bondAcross = !atomByAtom || (opts & PerceivePeriodicBonds) != 0;
+  Perception perception = Perception::All;
+  if (atomByAtom)
+    perception = bondAcross ? Perception::AcrossFaces : Perception::None;
   std::vector<Index> site;
   const Array<PeriodicComponent> components =
-    findComponents(molecule, bondTolerance, site, atomByAtom);
+    findComponents(molecule, bondTolerance, site, perception, atomByAtom);
 
   const bool trueCell = makesSupercell(rangeMin, rangeMax, mode);
   std::vector<ComponentPlacement> placements;
@@ -2217,7 +2242,6 @@ CrystalTools::PackingResult CrystalTools::packCrystal(Molecule& molecule,
         result.hadPeriodicComponent || box.size() > 0.0;
   }
 
-  const bool bondAcross = !atomByAtom || (opts & PerceivePeriodicBonds) != 0;
   buildPlacements(molecule, components, placements, site, bondAcross);
   if (trueCell)
     enlargeCell(molecule, rangeMax - rangeMin);

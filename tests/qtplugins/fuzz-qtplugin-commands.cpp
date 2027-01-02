@@ -103,6 +103,8 @@ namespace {
 
 constexpr int kMaxOperations = 50;
 constexpr int kMaxOptions = 6;
+// Supercells of supercells grow quickly, so stop building them from here on.
+constexpr Index kMaxSupercellSource = 200;
 constexpr int kMaxListLength = 6;
 
 // The option keys the commands read (atoms, id, index, element, axis, value),
@@ -486,6 +488,9 @@ extern "C" __attribute__((visibility("default"))) int LLVMFuzzerTestOneInput(
       QVariantMap options = makeOptions(reader, 0);
       if (command == "buildSupercell")
         boundSupercell(options);
+      if (command == "buildSupercell" &&
+          harness.molecule()->atomCount() > kMaxSupercellSource)
+        continue;
       trace.push_back(describeOperation(command, options).toStdString());
 
       const CommandOutcome outcome =

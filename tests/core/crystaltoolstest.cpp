@@ -1589,6 +1589,64 @@ TEST(CrystalToolsTest, repackingEqualsPackingTheOriginal)
   EXPECT_LT(longestBond(view), 1.2);
 }
 
+// Two elements that share a position, as in an unlabeled mixed site, are both
+// copied and both filled.
+TEST(CrystalToolsTest, mixedElementSites)
+{
+  Molecule mixed = boxCell(Vector3(9.0, 10.0, 11.0),
+                           { { 13, { 1, 1.5, 2 } }, { 14, { 1, 1.5, 2 } } });
+  auto count = [](const Molecule& mol, unsigned char element) {
+    const auto& numbers = mol.atomicNumbers();
+    return std::count(numbers.begin(), numbers.end(), element);
+  };
+  for (const double low : { 0.0, -0.9 }) {
+    Molecule mol = mixed;
+    ASSERT_TRUE(pack(mol, PackingMode::Atoms, low, 2.0).success);
+    EXPECT_GE(count(mol, 13), 8) << low;
+    EXPECT_EQ(count(mol, 13), count(mol, 14)) << low;
+  }
+
+  mixed.setHallNumber(81);
+  ASSERT_TRUE(CrystalTools::fillFromSymmetry(mixed).success);
+  EXPECT_EQ(count(mixed, 13), 4);
+  EXPECT_EQ(count(mixed, 14), 4);
+}
+
+// Packing by atoms adds no bond inside the cell, whether or not the molecule
+// holds a second copy of a site.
+TEST(CrystalToolsTest, packCrystalAtomsKeepsMissingBonds)
+{
+  for (const bool repeated : { false, true }) {
+    for (const auto options :
+         { CrystalTools::None, CrystalTools::PerceivePeriodicBonds }) {
+      SCOPED_TRACE(repeated);
+      SCOPED_TRACE(static_cast<int>(options));
+      // an unbonded C-O inside the cell, and one across the a face
+      Molecule mol = boxCell(Vector3(8.0, 8.0, 8.0), { { 6, { 3, 2, 2 } },
+                                                       { 8, { 4.1, 2, 2 } },
+                                                       { 6, { 7.6, 5, 5 } },
+                                                       { 8, { 0.7, 5, 5 } } });
+      if (repeated)
+        mol.addAtom(6).setPosition3d(Vector3(11.0, 2.0, 2.0));
+      ASSERT_TRUE(CrystalTools::packCrystal(mol, Vector3::Zero(),
+                                            Vector3(2.0, 1.0, 1.0),
+                                            PackingMode::Atoms, options)
+                    .success);
+      EXPECT_EQ(mol.atomCount(), 8u);
+      EXPECT_EQ(mol.bondCount(), options == CrystalTools::None ? 0u : 1u);
+    }
+  }
+}
+
+// In a cell thinner than the site tolerance, sites cannot be told apart.
+TEST(CrystalToolsTest, packCrystalRefusesFlatCells)
+{
+  Molecule mol = boxCell(Vector3(5.0, 5.0, 0.015), { { 6, { 1, 1, 0 } } });
+  EXPECT_FALSE(pack(mol, PackingMode::Atoms, 0, 2).success);
+  EXPECT_EQ(CrystalTools::uniqueSiteCount(mol), 0u);
+  EXPECT_EQ(mol.atomCount(), 1u);
+}
+
 TEST(CrystalToolsTest, makesSupercell)
 {
   const Vector3 low = Vector3::Zero();
