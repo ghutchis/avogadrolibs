@@ -17,6 +17,7 @@
 #include <avogadro/core/atom.h>
 #include <avogadro/core/avogadrocore.h>
 #include <avogadro/core/bond.h>
+#include <avogadro/core/constraint.h>
 #include <avogadro/core/crystaltools.h>
 #include <avogadro/core/residue.h>
 #include <avogadro/core/unitcell.h>
@@ -628,6 +629,15 @@ public:
    * @param offset The atomic index offset for the new residue.
    */
   void addResidue(const Core::Residue& residue, Index offset = 0);
+
+  /**
+   * Replace the constraints. Undo and redo emit Molecule::Constraints.
+   * @param constraints The new constraints.
+   * @param undoText The undo text to be displayed for undo commands.
+   */
+  void setConstraints(
+    const std::vector<Core::Constraint>& constraints,
+    const QString& undoText = QStringLiteral("Change Constraints"));
 
   /**
    * Generic edit that changes the current molecule to be @a newMolecule.

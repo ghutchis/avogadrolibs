@@ -1695,8 +1695,9 @@ void Forcefield::unfuseSelected()
   if (m_molecule == nullptr || m_molecule->isSelectionEmpty())
     return; // nothing to do until there's a valid selection
 
+  const auto before = m_molecule->constraints();
   if (Core::unfuseAtoms(*m_molecule, m_molecule->selectedAtoms()) > 0)
-    m_molecule->emitChanged(QtGui::Molecule::Constraints);
+    recordConstraintChange(before, tr("Unfuse Atoms"));
 }
 
 void Forcefield::fuseSelected()
@@ -1704,8 +1705,21 @@ void Forcefield::fuseSelected()
   if (m_molecule == nullptr || m_molecule->isSelectionEmpty())
     return; // nothing to do until there's a valid selection
 
-  if (Core::fuseAtoms(*m_molecule, m_molecule->selectedAtoms()) > 0)
-    m_molecule->emitChanged(QtGui::Molecule::Constraints);
+  // Fusing atoms that now coincide only removes constraints.
+  const auto before = m_molecule->constraints();
+  if (Core::fuseAtoms(*m_molecule, m_molecule->selectedAtoms()) > 0 ||
+      m_molecule->constraints().size() != before.size())
+    recordConstraintChange(before, tr("Fuse Atoms"));
+}
+
+void Forcefield::recordConstraintChange(
+  const std::vector<Core::Constraint>& before, const QString& undoText)
+{
+  // The undo command takes the old constraints from the molecule, and sets the
+  // new ones when it is pushed.
+  const auto after = m_molecule->constraints();
+  m_molecule->setConstraints(before);
+  m_molecule->undoMolecule()->setConstraints(after, undoText);
 }
 
 #ifdef AVOGADRO_USE_SUBPROCESS

@@ -823,6 +823,22 @@ void RWMolecule::cancelBackgroundCalculations()
   MeshGenerator::cancelAllCalculations();
 }
 
+void RWMolecule::setConstraints(
+  const std::vector<Core::Constraint>& constraints, const QString& undoText)
+{
+  const auto& current = m_molecule.constraints();
+  auto* comm = new SetArrayCommand<Core::Constraint>(
+    *this,
+    [](Molecule& mol, const Array<Core::Constraint>& values) {
+      mol.setConstraints({ values.begin(), values.end() });
+      mol.emitChanged(Molecule::Constraints);
+    },
+    Array<Core::Constraint>(current.begin(), current.end()),
+    Array<Core::Constraint>(constraints.begin(), constraints.end()));
+  comm->setText(undoText);
+  m_undoStack.push(comm);
+}
+
 void RWMolecule::modifyMolecule(const Molecule& newMolecule,
                                 Molecule::MoleculeChanges changes,
                                 const QString& undoText)

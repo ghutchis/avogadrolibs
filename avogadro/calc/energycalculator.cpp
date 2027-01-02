@@ -297,16 +297,18 @@ void EnergyCalculator::constraintGradients(const Eigen::VectorXd& x,
 
     const Vector3d vA = x.segment<3>(3 * a);
     const Vector3d vB = x.segment<3>(3 * b);
-
-    Real distance = 0.0;
-    Vector3d aGrad, bGrad;
-    if (!distanceGradient(vA, vB, distance, aGrad, bGrad))
-      continue; // no direction to push coincident atoms in
+    const Vector3d vAB = vA - vB;
+    const Real distance = vAB.norm();
+    // Coincident atoms have no direction to be pushed in. Any other distance
+    // does, however short, so this does not use distanceGradient(), which would
+    // drop the force but not the energy below its cutoff.
+    if (!std::isfinite(distance) || distance <= 0.0)
+      continue;
     const Real delta = distance - constraint.value();
     const Real dE = constraint.k() * 2 * delta;
 
-    grad.segment<3>(3 * a) += dE * aGrad;
-    grad.segment<3>(3 * b) += dE * bGrad;
+    grad.segment<3>(3 * a) += (dE * vAB) / distance;
+    grad.segment<3>(3 * b) -= (dE * vAB) / distance;
   }
 
   for (const auto& constraint : m_angleConstraints) {

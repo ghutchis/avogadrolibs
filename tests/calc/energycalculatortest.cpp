@@ -1137,6 +1137,31 @@ TEST(RestraintTest, BaseGradientDependsOnValueReportingRestraints)
   EXPECT_TRUE(grad.isApprox(2.0 * x, 1e-5));
 }
 
+TEST(RestraintTest, ShortDistanceGradientMatchesFiniteDifference)
+{
+  RestraintOnlyCalculator calc;
+  calc.setConstraints({ Constraint(0, 1, MaxIndex, MaxIndex, 1.5) });
+
+  for (const double distance : { 1.0e-2, 5.0e-4, 1.0e-5 }) {
+    SCOPED_TRACE(distance);
+    Eigen::VectorXd x = Eigen::VectorXd::Zero(6);
+    x[3] = distance;
+    Eigen::VectorXd grad = Eigen::VectorXd::Zero(6);
+    calc.constraintGradients(x, grad);
+
+    // along the line between the atoms, where the energy is smooth
+    const double step = 0.1 * distance;
+    Eigen::VectorXd plus = x;
+    Eigen::VectorXd minus = x;
+    plus[3] += step;
+    minus[3] -= step;
+    const double expected =
+      (calc.value(plus) - calc.value(minus)) / (2.0 * step);
+    EXPECT_NEAR(grad[3], expected, 1.0e-4 * std::abs(expected));
+    EXPECT_NEAR(grad[0], -expected, 1.0e-4 * std::abs(expected));
+  }
+}
+
 TEST(RestraintTest, CoincidentDistanceConstraintProducesFiniteZeroGradient)
 {
   Eigen::VectorXd x(6);

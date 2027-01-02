@@ -31,6 +31,15 @@ constexpr Real minPreferredDistance = 1.0e-3;
 // torsions. Distances alone barely resist out-of-plane motion in a slightly
 // puckered sheet, since their stiffness scales as (height / length)^2.
 constexpr Real planarTolerance = 0.3;
+// Selections within this distance (in Angstrom) of a line are held with angles,
+// as torsions are ill-conditioned there. An angle close to 180 degrees does not
+// fix the direction of the bend, so the atoms can shift by about this much.
+constexpr Real collinearTolerance = 0.02;
+// Sine of the bond angles below which a torsion is given a smaller force
+// constant, as its stiffness in Cartesian coordinates scales as 1 / sin^2, and
+// below which it is replaced by an angle.
+constexpr Real softenedTorsionSin = 0.3;
+constexpr Real minTorsionSin = 0.02;
 // Number of nearby anchored atoms examined first when choosing local anchors.
 constexpr std::size_t localCandidateLimit = 24;
 // Fewest low-degree atoms worth restricting the local candidates to.
@@ -133,6 +142,11 @@ public:
 
   void addAngle(std::size_t i, std::size_t j, std::size_t k)
   {
+    // angleGradient() is zero for legs this short
+    if ((m_pts[i] - m_pts[j]).norm() < minPreferredDistance ||
+        (m_pts[k] - m_pts[j]).norm() < minPreferredDistance)
+      return;
+
     const Real angle = calculateAngle(m_pts[i], m_pts[j], m_pts[k]);
     if (std::isfinite(angle)) {
       m_constraints.emplace_back(m_atomIds[i], m_atomIds[j], m_atomIds[k],
@@ -140,13 +154,19 @@ public:
     }
   }
 
-  void addTorsion(std::size_t i, std::size_t j, std::size_t k, std::size_t l)
+  // minSin is the smaller sine of the angles i-j-k and j-k-l.
+  void addTorsion(std::size_t i, std::size_t j, std::size_t k, std::size_t l,
+                  Real minSin)
   {
     const Real dihedral =
       calculateDihedral(m_pts[i], m_pts[j], m_pts[k], m_pts[l]);
     if (std::isfinite(dihedral)) {
       m_constraints.emplace_back(m_atomIds[i], m_atomIds[j], m_atomIds[k],
                                  m_atomIds[l], dihedral);
+      if (minSin < softenedTorsionSin) {
+        const Real scale = minSin / softenedTorsionSin;
+        m_constraints.back().setK(Constraint::DefaultAngularK * scale * scale);
+      }
     }
   }
 
@@ -193,9 +213,8 @@ std::vector<Candidate> toCandidates(std::size_t target,
   return result;
 }
 
-// Chooses the anchors of one target atom, one at a time. Each pick scores the
-// nearest anchored atoms, and falls back to all of them when the local
-// neighborhood is too close to collinear or coplanar.
+// Chooses the anchors of one target atom, one at a time, by scoring the nearest
+// anchored atoms.
 class AnchorPicker
 {
 public:
@@ -223,21 +242,36 @@ public:
   // Pick the unused candidate with the best score. measure(candidate) returns
   // its geometric quality and its score before weighting by distance and
   // degree. If the local pick has a quality below minQuality, any anchored atom
-  // that improves on the quality is used instead.
+  // that improves on the quality is used instead, and one that already has
+  // softDegreeCap distances only if the others are not good enough.
   template <typename Measure>
   Candidate pick(Real minQuality, Measure&& measure)
   {
     auto [best, quality] = bestOf(m_local, false, measure);
-    if (quality < minQuality) {
-      if (m_all.empty()) {
-        m_all = toCandidates(
-          m_target, rankAnchored(m_target, m_anchored, m_pts, m_builder),
-          m_pts);
-      }
-      const auto [farBest, farQuality] = bestOf(m_all, true, measure);
-      if (farQuality > quality)
+    for (int maxDegree : { softDegreeCap, std::numeric_limits<int>::max() }) {
+      if (quality >= minQuality)
+        break;
+      const auto far = toCandidates(
+        m_target,
+        rankAnchored(m_target, m_anchored, m_pts, m_builder, maxDegree), m_pts);
+      const auto [farBest, farQuality] = bestOf(far, true, measure);
+      if (farQuality > quality) {
         best = farBest;
+        quality = farQuality;
+      }
     }
+    m_picked.push_back(best.localIdx);
+    return best;
+  }
+
+  // As pick(), but without looking beyond the nearest atoms: nothing is picked
+  // if none of them reaches minQuality.
+  template <typename Measure>
+  std::optional<Candidate> pickLocal(Real minQuality, Measure&& measure)
+  {
+    const auto [best, quality] = bestOf(m_local, false, measure);
+    if (quality < minQuality)
+      return std::nullopt;
     m_picked.push_back(best.localIdx);
     return best;
   }
@@ -280,7 +314,6 @@ private:
   const std::vector<Vector3>& m_pts;
   const NetworkBuilder& m_builder;
   std::vector<Candidate> m_local;
-  std::vector<Candidate> m_all; // filled on the first fallback
   std::vector<std::size_t> m_picked;
 };
 
@@ -459,13 +492,32 @@ std::vector<Constraint> buildCollinearConstraints(
   const std::size_t k = spine.size();
   for (std::size_t i = 0; i + 1 < k; ++i)
     builder.addDistance(spine[i], spine[i + 1]);
-  for (std::size_t i = 0; i + 2 < k; ++i) {
+  for (std::size_t i = 0; i + 2 < k; ++i)
     builder.addDistance(spine[i], spine[i + 2]);
-    builder.addAngle(spine[i], spine[i + 1], spine[i + 2]);
+
+  // Hold each atom inside the spine by one angle, from bisecting it repeatedly.
+  // Angles between neighbors alone would let small bends add up along a chain.
+  std::vector<std::pair<std::size_t, std::size_t>> segments = { { 0, k - 1 } };
+  while (!segments.empty()) {
+    const auto [lo, hi] = segments.back();
+    segments.pop_back();
+    if (hi - lo < 2)
+      continue;
+    const std::size_t mid = lo + (hi - lo) / 2;
+    builder.addAngle(spine[lo], spine[mid], spine[hi]);
+    segments.emplace_back(lo, mid);
+    segments.emplace_back(mid, hi);
   }
 
   // Anchor any coincident atom to its nearest non-coincident spine neighbors.
+  // Distances along the line do not hold it there, so add a zero angle with the
+  // atom it coincides with.
   for (const auto& [twin, spinePos] : twins) {
+    if (k > 1) {
+      const std::size_t neighbor =
+        (spinePos + 1 < k) ? spine[spinePos + 1] : spine[spinePos - 1];
+      builder.addAngle(twin, neighbor, spine[spinePos]);
+    }
     if (spinePos > 0)
       builder.addDistance(twin, spine[spinePos - 1]);
     if (spinePos + 1 < k)
@@ -481,7 +533,8 @@ std::vector<Constraint> buildCollinearConstraints(
 
 // Add an improper torsion holding target in the plane of its non-collinear
 // anchors, choosing the anchor permutation with best-conditioned inner bond
-// angles so dihedralGradient() is never near-singular.
+// angles so dihedralGradient() is never near-singular. If all of them are close
+// to collinear, hold the target on their line with an angle instead.
 void addPlanarTorsion(std::size_t target,
                       const std::array<std::size_t, 3>& anchors,
                       const std::vector<Vector3>& pts, NetworkBuilder& builder)
@@ -513,8 +566,33 @@ void addPlanarTorsion(std::size_t target,
     }
   } while (std::next_permutation(order.begin(), order.end()));
 
-  if (bestSin >= 1.0e-4)
-    builder.addTorsion(target, best[0], best[1], best[2]);
+  if (bestSin >= minTorsionSin)
+    builder.addTorsion(target, best[0], best[1], best[2], bestSin);
+  else
+    builder.addAngle(target, anchors[0], anchors[1]);
+}
+
+// Pick the anchor that completes the plane of a target and its anchors c0 and
+// c1: off the line through them, so the target has no 2D flip ambiguity and a
+// full rank-2 in-plane Jacobian.
+Candidate pickInPlane(AnchorPicker& picker, const Candidate& c0,
+                      const Candidate& c1, const std::vector<Vector3>& pts)
+{
+  const Real sin01 = c0.dir.cross(c1.dir).norm();
+  const Vector3 edge01 = pts[c1.localIdx] - pts[c0.localIdx];
+  const Real len01 = edge01.norm();
+  const Vector3 dir01 = (len01 > minValidDistance) ? Vector3(edge01 / len01)
+                                                   : Vector3(Vector3::UnitX());
+  return picker.pick(0.05, [&](const Candidate& c) {
+    const Vector3 v = pts[c.localIdx] - pts[c0.localIdx];
+    const Real scale = std::max(len01, v.norm());
+    const Real alt =
+      (scale > minValidDistance) ? (v.cross(dir01).norm() / scale) : 0.0;
+    const Real s02 = c0.dir.cross(c.dir).norm();
+    const Real s12 = c1.dir.cross(c.dir).norm();
+    const Real gram2 = std::sqrt(sin01 * sin01 + s02 * s02 + s12 * s12);
+    return std::pair(alt, alt * (0.1 + gram2));
+  });
 }
 
 // Build a 2D planar restraint network: 3 non-collinear distance anchors +
@@ -540,24 +618,7 @@ std::vector<Constraint> buildPlanarConstraints(
         return std::pair(sinVal, sinVal);
       });
 
-      // a2: non-collinear with line (a0, a1) so the atom has no 2D flip
-      // ambiguity and full rank-2 in-plane Jacobian.
-      const Real sin01 = c0.dir.cross(c1.dir).norm();
-      const Vector3 edge01 = pts[c1.localIdx] - pts[c0.localIdx];
-      const Real len01 = edge01.norm();
-      const Vector3 dir01 = (len01 > minValidDistance)
-                              ? Vector3(edge01 / len01)
-                              : Vector3(Vector3::UnitX());
-      const Candidate c2 = picker.pick(0.05, [&](const Candidate& c) {
-        const Vector3 v = pts[c.localIdx] - pts[c0.localIdx];
-        const Real scale = std::max(len01, v.norm());
-        const Real alt =
-          (scale > minValidDistance) ? (v.cross(dir01).norm() / scale) : 0.0;
-        const Real s02 = c0.dir.cross(c.dir).norm();
-        const Real s12 = c1.dir.cross(c.dir).norm();
-        const Real gram2 = std::sqrt(sin01 * sin01 + s02 * s02 + s12 * s12);
-        return std::pair(alt, alt * (0.1 + gram2));
-      });
+      const Candidate c2 = pickInPlane(picker, c0, c1, pts);
 
       const std::array<std::size_t, 3> anchors = { c0.localIdx, c1.localIdx,
                                                    c2.localIdx };
@@ -579,7 +640,9 @@ std::vector<Constraint> buildPlanarConstraints(
 // Build a 3D non-coplanar sparse rigid distance network: a rigid seed
 // tetrahedron, 4 non-coplanar local anchors per added atom (guarantees unique
 // 3D realization with rank-3 Jacobian and bounded degree), plus an optional
-// global bounding-tetrahedron brace (at most 6 extra edges).
+// global bounding-tetrahedron brace (at most 6 extra edges). Where the local
+// anchors are coplanar, a torsion takes the place of the fourth one: looking
+// farther away for it could tie a whole facet to one off-plane atom.
 std::vector<Constraint> build3DConstraints(const std::vector<Index>& atomIds,
                                            const std::vector<Vector3>& pts,
                                            const Vector3& centroid)
@@ -649,10 +712,14 @@ std::vector<Constraint> build3DConstraints(const std::vector<Index>& atomIds,
       // a2: completes a 3D frame of unit vectors from the atom.
       const Vector3 cross01 = c0.dir.cross(c1.dir);
       const Real cross01Norm = std::max(cross01.norm(), 1.0e-12);
-      const Candidate c2 = picker.pick(0.1, [&](const Candidate& c) {
+      const auto offPlane = picker.pickLocal(0.1, [&](const Candidate& c) {
         const Real vol = std::abs(cross01.dot(c.dir)) / cross01Norm;
         return std::pair(vol, vol);
       });
+      const Candidate c2 =
+        offPlane ? *offPlane : pickInPlane(picker, c0, c1, pts);
+      for (const Candidate& c : { c0, c1, c2 })
+        builder.addDistance(atom, c.localIdx);
 
       // a3: strictly non-coplanar with triangle (a0, a1, a2) to eliminate
       // mirror-flip ambiguity and guarantee a full rank-3 Jacobian even when
@@ -670,7 +737,7 @@ std::vector<Constraint> build3DConstraints(const std::vector<Index>& atomIds,
       const Eigen::Matrix3d gramBase = c0.dir * c0.dir.transpose() +
                                        c1.dir * c1.dir.transpose() +
                                        c2.dir * c2.dir.transpose();
-      const Candidate c3 = picker.pick(0.05, [&](const Candidate& c) {
+      const auto c3 = picker.pickLocal(0.05, [&](const Candidate& c) {
         const Vector3 diff = pts[c.localIdx] - pts[c0.localIdx];
         const Real denom = std::max(triScale, diff.norm());
         const Real heightRatio = (denom > minValidDistance)
@@ -682,8 +749,12 @@ std::vector<Constraint> build3DConstraints(const std::vector<Index>& atomIds,
         return std::pair(heightRatio, heightRatio * (0.1 + cond));
       });
 
-      for (const Candidate& c : { c0, c1, c2, c3 })
-        builder.addDistance(atom, c.localIdx);
+      if (offPlane && c3) {
+        builder.addDistance(atom, c3->localIdx);
+      } else {
+        addPlanarTorsion(atom, { c0.localIdx, c1.localIdx, c2.localIdx }, pts,
+                         builder);
+      }
     });
 
   // Step 3: Global extremal-tetrahedron brace (at most 6 extra edges) to
@@ -791,10 +862,6 @@ std::vector<Constraint> fuseConstraints(const Array<Vector3>& positions,
   if (extent[2] < minValidDistance)
     return {};
 
-  // Much tighter than planarTolerance, as the collinear network has no torsions
-  // to hold a zigzag chain.
-  const Real collinearTolerance = std::max(1.0e-3, 1.0e-5 * extent[2]);
-
   if (extent[1] < collinearTolerance)
     return buildCollinearConstraints(uniqueAtoms, pts, centroid, axes.col(2));
 
@@ -808,12 +875,11 @@ std::size_t fuseAtoms(Molecule& molecule, const std::vector<Index>& atoms)
 {
   const std::vector<Constraint> generated =
     fuseConstraints(molecule.atomPositions3d(), atoms);
-  if (generated.empty())
-    return 0;
 
   // Replace any existing internal constraints among these atoms so re-fusing
   // after moving atoms leaves no stale or duplicate restraints behind, while
-  // preserving every external constraint.
+  // preserving every external constraint. This also applies if there is nothing
+  // to add, e.g. because the atoms now coincide.
   unfuseAtoms(molecule, atoms);
 
   auto& existing = molecule.constraints();

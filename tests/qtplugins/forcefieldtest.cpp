@@ -7,6 +7,7 @@
 #include "forcefield.h"
 
 #include <avogadro/qtgui/molecule.h>
+#include <avogadro/qtgui/rwmolecule.h>
 #include "obmmenergy.h"
 #include "scriptenergy.h"
 
@@ -19,6 +20,8 @@
 #include <QtCore/QtGlobal>
 
 #include <cmath>
+#include <functional>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -161,6 +164,71 @@ TEST(ForcefieldCommandTest, clearingMoleculeDoesNotWarn)
   forcefield.setMolecule(nullptr);
   qInstallMessageHandler(previousHandler);
   EXPECT_TRUE(warnings.isEmpty()) << warnings.join("\n").toStdString();
+}
+
+TEST(ForcefieldCommandTest, fuseAndUnfuseAreUndoable)
+{
+  using Avogadro::Vector3;
+  using Avogadro::QtGui::Molecule;
+
+  Molecule molecule;
+  for (int i = 0; i < 3; ++i) {
+    molecule.addAtom(6).setPosition3d(Vector3(1.5 * i, 0.3 * (i % 2), 0.0));
+  }
+  molecule.addConstraint(3.0, 0, 2);
+  molecule.addConstraint(1.5, 1, 2);
+  molecule.setAtomSelected(0, true);
+  molecule.setAtomSelected(1, true);
+
+  Avogadro::QtPlugins::Forcefield forcefield;
+  forcefield.setMolecule(&molecule);
+  std::vector<unsigned int> changes;
+  QObject::connect(&molecule, &Molecule::changed, &forcefield,
+                   [&changes](unsigned int c) { changes.push_back(c); });
+  QUndoStack& stack = molecule.undoMolecule()->undoStack();
+  const std::vector<unsigned int> once = { Molecule::Constraints };
+
+  // Run an action, and check the number of constraints and the signal after it,
+  // after undo and after redo.
+  auto check = [&](const std::function<void()>& action, std::size_t before,
+                   std::size_t after) {
+    ASSERT_EQ(molecule.constraints().size(), before);
+    const int index = stack.index();
+    changes.clear();
+    action();
+    EXPECT_EQ(molecule.constraints().size(), after);
+    EXPECT_EQ(changes, once);
+    EXPECT_EQ(stack.index(), index + 1);
+
+    changes.clear();
+    stack.undo();
+    EXPECT_EQ(molecule.constraints().size(), before);
+    EXPECT_EQ(changes, once);
+
+    changes.clear();
+    stack.redo();
+    EXPECT_EQ(molecule.constraints().size(), after);
+    EXPECT_EQ(changes, once);
+  };
+  auto fuse = [&] { QMetaObject::invokeMethod(&forcefield, "fuseSelected"); };
+  auto unfuse = [&] {
+    QMetaObject::invokeMethod(&forcefield, "unfuseSelected");
+  };
+
+  check(fuse, 2, 3);
+  check(unfuse, 3, 2);
+
+  // Nothing to remove, so no undo step and no signal.
+  const int index = stack.index();
+  changes.clear();
+  unfuse();
+  EXPECT_EQ(stack.index(), index);
+  EXPECT_TRUE(changes.empty());
+
+  // Fusing atoms that now coincide only removes the old constraint.
+  check(fuse, 2, 3);
+  molecule.setAtomPosition3d(1, molecule.atomPosition3d(0));
+  check(fuse, 3, 2);
 }
 
 #ifndef _WIN32

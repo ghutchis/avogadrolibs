@@ -138,6 +138,11 @@ private slots:
   void onWorkerReady();
 
 private:
+  // Make a change already made to the molecule's constraints undoable, and
+  // emit it. Before has the constraints from before the change.
+  void recordConstraintChange(const std::vector<Core::Constraint>& before,
+                              const QString& undoText);
+
   // Which command (if any) is waiting on the in-flight worker run. GUI-
   // triggered runs leave this at None; onEnergyDone()/onForcesDone()/
   // onOptimizeChunkDone() branch on it to decide whether to show a dialog

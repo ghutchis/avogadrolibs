@@ -174,6 +174,54 @@ void expectInfinitesimallyRigid3D(const Array<Vector3>& positions,
     EXPECT_LT(sv(k), 1.0e-8);
 }
 
+int maxDistanceDegree(std::size_t atomCount,
+                      const std::vector<Constraint>& constraints)
+{
+  std::vector<int> degree(atomCount, 0);
+  for (const Constraint& c : constraints) {
+    if (c.type() == Constraint::DistanceConstraint) {
+      ++degree[c.aIndex()];
+      ++degree[c.bIndex()];
+    }
+  }
+  return *std::max_element(degree.begin(), degree.end());
+}
+
+// The harmonic energy of the restraints at other positions, in kJ/mol.
+Real restraintEnergy(const Array<Vector3>& positions,
+                     const std::vector<Constraint>& constraints)
+{
+  Real energy = 0.0;
+  for (const Constraint& c : constraints) {
+    Real delta = 0.0;
+    c.evaluate(positions, delta);
+    delta -= c.value();
+    if (c.type() != Constraint::DistanceConstraint)
+      delta = std::remainder(delta, 360.0) * DEG_TO_RAD;
+    energy += c.k() * delta * delta;
+  }
+  return energy;
+}
+
+// The largest eigenvalue of J^T K J, in kJ/mol/Angstrom^2.
+Real maxStiffness(const Array<Vector3>& positions,
+                  const std::vector<Constraint>& constraints)
+{
+  Eigen::MatrixXd J = constraintJacobian(positions, constraints);
+  for (Eigen::Index row = 0; row < J.rows(); ++row)
+    J.row(row) *= std::sqrt(constraints[static_cast<std::size_t>(row)].k());
+  const Real largest = Eigen::JacobiSVD<Eigen::MatrixXd>(J).singularValues()(0);
+  return largest * largest;
+}
+
+Array<Vector3> makeZigzag(int count, Real offset)
+{
+  Array<Vector3> chain;
+  for (int i = 0; i < count; ++i)
+    chain.push_back(Vector3(1.3 * i, (i % 2) ? offset : -offset, 0.0));
+  return chain;
+}
+
 } // namespace
 
 TEST(ConstraintToolsTest, degenerateInputs)
@@ -235,17 +283,12 @@ TEST(ConstraintToolsTest, nanoparticleIsSparseRigidAndBoundedDegree)
   // all-pairs would emit 124,750 constraints with vertex degree 499.
   const Array<Vector3> cluster500 = makeFccCluster(500);
   const auto c500 = fuseConstraints(cluster500, iotaAtoms(500));
+  // 3N - 6 constraints are needed for a rigid body
+  EXPECT_GE(c500.size(), 3u * 500u - 6u);
   EXPECT_LE(c500.size(), 4u * 500u - 4u);
   expectZeroResidual(cluster500, c500);
 
-  std::vector<int> degree(500, 0);
-  for (const Constraint& c : c500) {
-    ASSERT_EQ(c.type(), Constraint::DistanceConstraint);
-    ++degree[c.aIndex()];
-    ++degree[c.bIndex()];
-  }
-  const int maxDegree = *std::max_element(degree.begin(), degree.end());
-  EXPECT_LE(maxDegree, 32);
+  EXPECT_LE(maxDistanceDegree(500, c500), 32);
 }
 
 TEST(ConstraintToolsTest, facetedSlabWithCoplanarNeighborhoodIsRigid)
@@ -354,6 +397,106 @@ TEST(ConstraintToolsTest, collinearChainIsSparse)
   expectZeroResidual(chain, constraints);
 }
 
+TEST(ConstraintToolsTest, smallBendsDoNotAddUpAlongChain)
+{
+  // Every angle of this chain is 0.09 degrees from straight, in alternating
+  // directions. With all the bends in the same direction instead, each angle
+  // and bond length is unchanged but the end of the chain is 3.5 Angstrom away.
+  constexpr int count = 60;
+  constexpr Real offset = 5.0e-4;
+  const Array<Vector3> chain = makeZigzag(count, offset);
+  const auto constraints = fuseConstraints(chain, iotaAtoms(count));
+  expectZeroResidual(chain, constraints);
+
+  const Real bond = (chain[1] - chain[0]).norm();
+  const Real bend = 2.0 * std::atan(2.0 * offset / 1.3);
+  Array<Vector3> arc;
+  Vector3 position = Vector3::Zero();
+  for (int i = 0; i < count; ++i) {
+    arc.push_back(position);
+    position += bond * Vector3(std::cos(i * bend), std::sin(i * bend), 0.0);
+  }
+  ASSERT_GT(arc[count - 1].y(), 3.0);
+
+  std::vector<Constraint> local;
+  for (Index i = 0; i + 2 < count; ++i) {
+    local.emplace_back(i, i + 1, i + 2, MaxIndex,
+                       180.0 - bend * Avogadro::RAD_TO_DEG);
+  }
+  EXPECT_LT(restraintEnergy(arc, local), 1.0e-3);
+  EXPECT_GT(restraintEnergy(arc, constraints), 20.0);
+}
+
+TEST(ConstraintToolsTest, nearlyCollinearChainHasBoundedStiffness)
+{
+  // On both sides of the switch between the collinear and planar networks. The
+  // stiffness of a plain torsion would go up to 4e9 here.
+  for (const Real offset : { 0.0011, 0.005, 0.015, 0.0205, 0.025, 0.04 }) {
+    SCOPED_TRACE(offset);
+    const Array<Vector3> chain = makeZigzag(10, offset);
+    const auto constraints = fuseConstraints(chain, iotaAtoms(chain.size()));
+    expectZeroResidual(chain, constraints);
+    EXPECT_LT(maxStiffness(chain, constraints),
+              20.0 * Constraint::DefaultDistanceK);
+  }
+}
+
+TEST(ConstraintToolsTest, offPlaneAtomDoesNotBecomeHub)
+{
+  // The neighbors of almost every atom in the sheet are coplanar with it, so
+  // the single atom above the sheet is the only one out of the plane.
+  Array<Vector3> positions;
+  for (int ix = 0; ix < 20; ++ix) {
+    for (int iy = 0; iy < 20; ++iy)
+      positions.push_back(Vector3(1.42 * ix, 1.42 * iy, 0.0));
+  }
+  positions.push_back(Vector3(5.0, 5.0, 1.5));
+
+  const auto constraints =
+    fuseConstraints(positions, iotaAtoms(positions.size()));
+  EXPECT_GE(constraints.size(), 3u * positions.size() - 6u);
+  EXPECT_LE(constraints.size(), 4u * positions.size() - 4u);
+  expectZeroResidual(positions, constraints);
+  EXPECT_LE(maxDistanceDegree(positions.size(), constraints), 32);
+}
+
+TEST(ConstraintToolsTest, coincidentAtomStaysAttached)
+{
+  Array<Vector3> positions;
+  positions.push_back(Vector3(0.0, 0.0, 0.0));
+  positions.push_back(Vector3(0.0, 0.0, 0.0));
+  positions.push_back(Vector3(1.5, 0.0, 0.0));
+  const auto constraints = fuseConstraints(positions, { 0, 1, 2 });
+  expectZeroResidual(positions, constraints);
+  for (const Constraint& c : constraints) {
+    if (c.type() == Constraint::DistanceConstraint)
+      EXPECT_GT(c.value(), 0.0);
+  }
+
+  // Swing one of the coincident atoms around the third, at the same distance.
+  for (Index moved : { 0, 1 }) {
+    Array<Vector3> swung = positions;
+    swung[moved] = Vector3(1.5, 1.5, 0.0);
+    EXPECT_GT(restraintEnergy(swung, constraints), 1000.0);
+  }
+}
+
+TEST(ConstraintToolsTest, fusingCoincidentAtomsRemovesStaleConstraints)
+{
+  Molecule mol;
+  mol.addAtom(6).setPosition3d(Vector3(0.0, 0.0, 0.0));
+  mol.addAtom(6).setPosition3d(Vector3(1.5, 0.0, 0.0));
+  mol.addAtom(6).setPosition3d(Vector3(3.0, 0.0, 0.0));
+  mol.addConstraint(1.5, 1, 2);
+  ASSERT_EQ(fuseAtoms(mol, { 0, 1 }), 1u);
+  ASSERT_EQ(mol.constraints().size(), 2u);
+
+  mol.setAtomPosition3d(1, mol.atomPosition3d(0));
+  EXPECT_EQ(fuseAtoms(mol, { 0, 1 }), 0u);
+  ASSERT_EQ(mol.constraints().size(), 1u);
+  EXPECT_TRUE(mol.constraints()[0].matches(1, 2));
+}
+
 TEST(ConstraintToolsTest, fuseAtomsDeduplicatesAndUpdatesValues)
 {
   Molecule mol;
@@ -403,6 +546,7 @@ TEST(ConstraintToolsTest, unfuseAtomsRemovesInternalAndPreservesExternal)
 
   const std::vector<Index> clusterAtoms = iotaAtoms(500);
   const std::size_t fusedCount = fuseAtoms(mol, clusterAtoms);
+  ASSERT_GE(fusedCount, 3u * 500u - 6u);
   EXPECT_LE(fusedCount, 4u * 500u - 4u);
   EXPECT_EQ(mol.constraints().size(), fusedCount + 2u);
 
